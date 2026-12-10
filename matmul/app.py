@@ -1,55 +1,49 @@
+import numpy as np
 import json
 import traceback
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from time import time
 
-import numpy as np
+from time import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
 INIT_DONE = False
 
 
-def matmul(n: int, seed=None):
-    """
-    Builds two n x n matrices and measures only np.matmul latency.
+# ============================================================
+# Matrix multiplication
+# ============================================================
 
-    Note:
-    - Matrix allocation and random generation are intentionally outside
-      the timed section, matching your original benchmark.
-    - If seed is provided, the generated matrices become deterministic.
-    """
+def matmul(n):
+    A = np.random.rand(n, n)
+    B = np.random.rand(n, n)
 
-    if seed is not None:
-        rng = np.random.default_rng(int(seed))
-        A = rng.random((n, n), dtype=np.float64)
-        B = rng.random((n, n), dtype=np.float64)
-    else:
-        A = np.random.rand(n, n)
-        B = np.random.rand(n, n)
-
+    # Measure only matrix multiplication latency
     start = time()
     C = np.matmul(A, B)
     latency = time() - start
 
-    # Touch C so the computation cannot be optimized away.
-    checksum = float(C[0, 0])
+    # Explicitly delete execution-related objects
+    del A
+    del B
+    del C
 
-    return latency, checksum
+    return latency
 
 
-def run_action(params):
+# ============================================================
+# Function handler
+# ============================================================
+
+def main(event):
     latencies = {}
     timestamps = {}
 
     timestamps["starting_time"] = time()
 
-    n = int(params.get("n", 1000))
-    metadata = params.get("metadata", {})
+    n = int(event["n"])
+    metadata = event["metadata"]
 
-    # Optional. Useful if you want identical matrices across containers.
-    seed = params.get("seed", None)
-
-    result, checksum = matmul(n, seed=seed)
+    result = matmul(n)
 
     latencies["function_execution"] = result
 
@@ -58,85 +52,88 @@ def run_action(params):
     return {
         "latencies": latencies,
         "timestamps": timestamps,
-        "metadata": metadata,
-        "n": n,
-        "seed": seed,
-        "checksum": checksum,
+        "metadata": metadata
     }
 
 
+# ============================================================
+# OpenWhisk HTTP handler
+# ============================================================
+
 class OpenWhiskHandler(BaseHTTPRequestHandler):
-    def _send_json(self, code, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(code)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+
+        return json.loads(body.decode("utf-8")) if body else {}
+
+    def send_json(self, status, response):
+        data = json.dumps(response).encode("utf-8")
+
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
 
-    def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
+        self.wfile.write(data)
 
-        if length == 0:
-            return {}
-
-        raw = self.rfile.read(length).decode("utf-8")
-
-        if not raw.strip():
-            return {}
-
-        return json.loads(raw)
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_json(200, {
+                "status": "ok",
+                "init_done": INIT_DONE
+            })
+        else:
+            self.send_json(404, {
+                "error": "not found"
+            })
 
     def do_POST(self):
         global INIT_DONE
 
         try:
             if self.path == "/init":
-                _ = self._read_json()
+                self.read_json()
+
                 INIT_DONE = True
-                self._send_json(200, {"ok": True})
-                return
 
-            if self.path == "/run":
-                payload = self._read_json()
+                self.send_json(200, {
+                    "ok": True
+                })
 
-                # OpenWhisk usually sends {"value": {...}}
-                # but this also accepts raw JSON directly.
-                params = payload.get("value", payload)
+            elif self.path == "/run":
+                payload = self.read_json()
 
-                result = run_action(params)
-                self._send_json(200, result)
-                return
+                # Support OpenWhisk and direct JSON payloads
+                event = payload.get("value", payload)
 
-            self._send_json(404, {"error": "not found"})
+                result = main(event)
+
+                self.send_json(200, result)
+
+            else:
+                self.send_json(404, {
+                    "error": "not found"
+                })
 
         except Exception as exc:
-            self._send_json(
-                502,
-                {
-                    "error": str(exc),
-                    "traceback": traceback.format_exc(),
-                },
-            )
+            self.send_json(502, {
+                "error": str(exc),
+                "traceback": traceback.format_exc()
+            })
 
-    def do_GET(self):
-        if self.path == "/health":
-            self._send_json(
-                200,
-                {
-                    "status": "ok",
-                    "init_done": INIT_DONE,
-                },
-            )
-            return
 
-        self._send_json(404, {"error": "not found"})
-
-    def log_message(self, format, *args):
-        return
-
+# ============================================================
+# Start HTTP server
+# ============================================================
 
 if __name__ == "__main__":
-    server = HTTPServer(("0.0.0.0", 8080), OpenWhiskHandler)
     print("Listening on 0.0.0.0:8080", flush=True)
+
+    server = HTTPServer(
+        ("0.0.0.0", 8080),
+        OpenWhiskHandler
+    )
+
     server.serve_forever()
